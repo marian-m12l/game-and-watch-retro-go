@@ -23,6 +23,12 @@
 #define COVERFLOW 0
 #endif /* COVERFLOW */
 
+
+#define FLASH_TIMEOUT_VALUE              50000U /* 50 s */
+
+#define BUFFER_SIZE (8*1024)
+uint8_t buffer[BUFFER_SIZE];
+
 static bool main_menu_cpu_oc_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event, uint32_t repeat)
 {
     int cpu_oc = oc_level_gets();
@@ -304,6 +310,32 @@ void soft_reset_do(void)
 
     NVIC_SystemReset();
 }
+
+static void extflash_program_1mib(void* offset) {
+    OSPI_DisableMemoryMappedMode();
+    OSPI_EraseSync(0, 1024*1024);
+    for (int i=0; i<1024*1024/BUFFER_SIZE; i++) {
+        OSPI_EnableMemoryMappedMode();
+        memcpy(buffer, offset + i*BUFFER_SIZE, BUFFER_SIZE);
+        OSPI_DisableMemoryMappedMode();
+        OSPI_Program(i*BUFFER_SIZE, buffer, BUFFER_SIZE);
+    }
+}
+
+static bool extflash_1mib_is_mario() {
+    // TODO hash ?
+    return *((uint32_t*)0x90000000) == 0x10a9d878 && *((uint32_t*)0x90000004) == 0xa220008d;
+}
+
+static void set_bank_swap(bool swapped) {
+    HAL_FLASH_OB_Unlock();
+    WRITE_REG(FLASH->BOOT_PRG, swapped ? 0x22220800 : 0x1ff00800);
+    HAL_StatusTypeDef status = FLASH_OB_WaitForLastOperation((uint32_t)FLASH_TIMEOUT_VALUE);
+    if (status != HAL_OK) {
+        // TODO Handle error, abort launch?
+    }
+    HAL_FLASH_OB_Launch();
+}
 #endif
 
 static void enable_full_debug_clock()
@@ -477,13 +509,38 @@ static void handle_options_menu()
         ODROID_DIALOG_CHOICE_SEPARATOR,
         {0, curr_lang->s_CPU_Overclock, ov_value, 1, &main_menu_cpu_oc_cb},
 #if INTFLASH_BANK == 2
-    //{9, curr_lang->s_Reboot, curr_lang->s_Original_system, 1, NULL},
+    {9, curr_lang->s_Reboot, curr_lang->s_Original_system, 1, NULL},
+    {10, "To Mario", "", 1, NULL},
+    {11, "To Zelda", "", 1, NULL},
 #endif
         ODROID_DIALOG_CHOICE_LAST};
 #if INTFLASH_BANK == 2
     int r = odroid_overlay_settings_menu(choices, &gui_redraw_callback);
-    if (r == 9)
+    if (r == 9) {
         soft_reset_do();
+    } else if (r == 10) {
+        // Copy 1MiB extflash
+        // TODO Should store nvram ??
+        if (!extflash_1mib_is_mario()) {
+            // Program Mario extflash
+            printf("Programming Mario extflash\n");
+            extflash_program_1mib((void*) 0x90400000);
+        }
+        // Tell patched OFW to boot with unswapped banks
+        set_bank_swap(false);
+        NVIC_SystemReset();
+    } else if (r == 11) {
+        // Copy 1MiB extflash
+        // TODO Should store nvram ??
+        if (extflash_1mib_is_mario()) {
+            // Program Zelda extflash
+            printf("Programming Zelda extflash\n");
+            extflash_program_1mib((void*) 0x90500000);
+        }
+        // Tell patched OFW to boot with swapped banks
+        set_bank_swap(true);
+        NVIC_SystemReset();
+    }
 #else
     odroid_overlay_settings_menu(choices, &gui_redraw_callback);
 #endif
